@@ -7,7 +7,7 @@ import {
   InvalidHpkeCiphersuiteError,
 } from "./errors.ts";
 
-import { Aead, CipherSuite, Kdf, Kem } from "hpke";
+import { AeadId, CipherSuite, KdfId, KemId } from "hpke";
 import { BHttpDecoder, BHttpEncoder } from "bhttp";
 
 const invalidEncodingErrorString = "Invalid message encoding";
@@ -28,17 +28,24 @@ async function randomBytes(l: number): Promise<Uint8Array> {
   return buffer;
 }
 
-function checkHpkeCiphersuite(kem: Kem, kdf: Kdf, aead: Aead) {
+function checkHpkeCiphersuite(kem: KemId, kdf: KdfId, aead: AeadId) {
   if (
-    kem != Kem.DhkemX25519HkdfSha256 &&
-    kdf != Kdf.HkdfSha256 &&
-    aead != Aead.Aes128Gcm
+    kem != KemId.DhkemX25519HkdfSha256 &&
+    kdf != KdfId.HkdfSha256 &&
+    aead != AeadId.Aes128Gcm
   ) {
     throw new InvalidHpkeCiphersuiteError(invalidHpkeCiphersuiteErrorString);
   }
 }
 
-function encodeSymmetricAlgorithms(kdf: Kdf, aead: Aead): Uint8Array {
+function toBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
+}
+
+function encodeSymmetricAlgorithms(kdf: KdfId, aead: AeadId): Uint8Array {
   return new Uint8Array([
     0x00,
     0x04, // Length
@@ -51,9 +58,9 @@ function encodeSymmetricAlgorithms(kdf: Kdf, aead: Aead): Uint8Array {
 
 export class KeyConfig {
   public keyId: number;
-  public kem: Kem;
-  public kdf: Kdf;
-  public aead: Aead;
+  public kem: KemId;
+  public kdf: KdfId;
+  public aead: AeadId;
   public keyPair: Promise<CryptoKeyPair>;
 
   constructor(keyId: number) {
@@ -61,9 +68,9 @@ export class KeyConfig {
       throw new InvalidConfigIdError(invalidKeyIdErrorString);
     }
     this.keyId = keyId;
-    this.kem = Kem.DhkemX25519HkdfSha256;
-    this.kdf = Kdf.HkdfSha256;
-    this.aead = Aead.Aes128Gcm;
+    this.kem = KemId.DhkemX25519HkdfSha256;
+    this.kdf = KdfId.HkdfSha256;
+    this.aead = AeadId.Aes128Gcm;
     const suite = new CipherSuite({
       kem: this.kem,
       kdf: this.kdf,
@@ -91,31 +98,31 @@ export class DeterministicKeyConfig extends KeyConfig {
       throw new InvalidConfigIdError(invalidKeyIdErrorString);
     }
     this.keyId = keyId;
-    this.kem = Kem.DhkemX25519HkdfSha256;
-    this.kdf = Kdf.HkdfSha256;
-    this.aead = Aead.Aes128Gcm;
+    this.kem = KemId.DhkemX25519HkdfSha256;
+    this.kdf = KdfId.HkdfSha256;
+    this.aead = AeadId.Aes128Gcm;
     const suite = new CipherSuite({
       kem: this.kem,
       kdf: this.kdf,
       aead: this.aead,
     });
-    this.keyPair = suite.deriveKeyPair(ikm);
+    this.keyPair = suite.kem.deriveKeyPair(toBuffer(ikm));
   }
 }
 
 export class PublicKeyConfig {
   public keyId: number;
-  public kem: Kem;
-  public kdf: Kdf;
-  public aead: Aead;
+  public kem: KemId;
+  public kdf: KdfId;
+  public aead: AeadId;
   public suite: CipherSuite;
   public publicKey: CryptoKey;
 
   constructor(
     keyId: number,
-    kem: Kem,
-    kdf: Kdf,
-    aead: Aead,
+    kem: KemId,
+    kdf: KdfId,
+    aead: AeadId,
     publicKey: CryptoKey,
   ) {
     if (keyId < 0 || keyId > 255) {
@@ -142,9 +149,8 @@ export class PublicKeyConfig {
       (this.kem >> 8) & 0xFF,
       this.kem & 0xFF,
     ]);
-    const kemContext = await this.suite.kemContext();
     const encodedKey = new Uint8Array(
-      await kemContext.serializePublicKey(
+      await this.suite.kem.serializePublicKey(
         this.publicKey,
       ),
     );
@@ -195,29 +201,29 @@ export class ServerResponseContext {
 
   async encapsulate(encodedResponse: Uint8Array): Promise<ServerResponse> {
     const responseNonce = await randomBytes(
-      max(this.suite.aeadKeySize, this.suite.aeadNonceSize),
+      max(this.suite.aead.keySize, this.suite.aead.nonceSize),
     );
     const salt = concatArrays(new Uint8Array(this.enc), responseNonce);
 
-    const kdf = await this.suite.kdfContext();
-    const prk = await kdf.extract(salt, this.secret);
+    const kdf = this.suite.kdf;
+    const prk = await kdf.extract(toBuffer(salt), toBuffer(this.secret));
     const aeadKey = await kdf.expand(
       prk,
-      new TextEncoder().encode(aeadKeyLabel),
-      this.suite.aeadKeySize,
+      toBuffer(new TextEncoder().encode(aeadKeyLabel)),
+      this.suite.aead.keySize,
     );
     const aeadNonce = await kdf.expand(
       prk,
-      new TextEncoder().encode(aeadNonceLabel),
-      this.suite.aeadNonceSize,
+      toBuffer(new TextEncoder().encode(aeadNonceLabel)),
+      this.suite.aead.nonceSize,
     );
 
-    const aeadKeyS = await this.suite.createAeadKey(aeadKey);
+    const aeadKeyS = this.suite.aead.createEncryptionContext(aeadKey);
     const encResponse = new Uint8Array(
       await aeadKeyS.seal(
         aeadNonce,
-        encodedResponse,
-        new TextEncoder().encode(""),
+        toBuffer(encodedResponse),
+        toBuffer(new TextEncoder().encode("")),
       ),
     );
 
@@ -229,7 +235,7 @@ export class ServerResponseContext {
     const encodedResponse = await encoder.encodeResponse(response);
 
     const serverResponse = await this.encapsulate(encodedResponse);
-    return new Response(serverResponse.encode(), {
+    return new Response(serverResponse.encode() as unknown as BodyInit, {
       status: 200,
       headers: {
         "Content-Type": "message/ohttp-res",
@@ -253,24 +259,29 @@ export class Server {
   async decapsulate(
     clientRequest: ClientRequest,
   ): Promise<ServerResponseContext> {
-    let info = new Uint8Array(new TextEncoder().encode(requestInfoLabel));
+    let info: Uint8Array = new Uint8Array(
+      new TextEncoder().encode(requestInfoLabel),
+    );
     info = concatArrays(info, new Uint8Array([0x00]));
     info = concatArrays(info, clientRequest.hdr);
 
     const recipientKeyPair = await this.config.keyPair;
     const recipient = await clientRequest.suite.createRecipientContext({
       recipientKey: recipientKeyPair,
-      enc: clientRequest.enc,
-      info: info,
+      enc: toBuffer(clientRequest.enc),
+      info: toBuffer(info),
     });
 
     const request = new Uint8Array(
-      await recipient.open(clientRequest.encapsulatedReq),
+      await recipient.open(toBuffer(clientRequest.encapsulatedReq)),
     );
 
     const exportContext = new TextEncoder().encode(responseInfoLabel);
     const secret = new Uint8Array(
-      await recipient.export(exportContext, clientRequest.suite.aeadKeySize),
+      await recipient.export(
+        toBuffer(exportContext),
+        clientRequest.suite.aead.keySize,
+      ),
     );
 
     return new ServerResponseContext(
@@ -287,29 +298,31 @@ export class Server {
     }
     const hdr = msg.slice(0, requestHdrLength);
     const keyId = hdr[0];
-    const kemId = (hdr[1] << 0xFF) | hdr[2];
-    const kdfId = (hdr[3] << 0xFF) | hdr[4];
-    const aeadId = (hdr[5] << 0xFF) | hdr[6];
+    const kemId = ((hdr[1] << 0xFF) | hdr[2]) as KemId;
+    const kdfId = ((hdr[3] << 0xFF) | hdr[4]) as KdfId;
+    const aeadId = ((hdr[5] << 0xFF) | hdr[6]) as AeadId;
 
     if (keyId != this.config.keyId) {
       throw new InvalidConfigIdError(invalidKeyIdErrorString);
     }
     checkHpkeCiphersuite(kemId, kdfId, aeadId);
-    
+
     const suite = new CipherSuite({
       kem: kemId,
       kdf: kdfId,
       aead: aeadId,
     });
-    
-    const encSize = suite.kemEncSize;
-    if (msg.length < requestHdrLength+encSize) {
+
+    const encSize = suite.kem.encSize;
+    if (msg.length < requestHdrLength + encSize) {
       throw new InvalidEncodingError(invalidEncodingErrorString);
     }
-    const enc = msg.slice(requestHdrLength, requestHdrLength+encSize);
-    
-    const encRequest = msg.slice(requestHdrLength+encSize, msg.length);
-    return await this.decapsulate(new ClientRequest(suite, hdr, enc, encRequest));
+    const enc = msg.slice(requestHdrLength, requestHdrLength + encSize);
+
+    const encRequest = msg.slice(requestHdrLength + encSize, msg.length);
+    return await this.decapsulate(
+      new ClientRequest(suite, hdr, enc, encRequest),
+    );
   }
 
   async decapsulateRequest(request: Request): Promise<ServerResponseContext> {
@@ -337,19 +350,18 @@ export class Server {
 export class ClientConstructor {
   async clientForConfig(config: Uint8Array): Promise<Client> {
     const keyId = config[0];
-    const kemId = (config[1] << 8) | config[2];
+    const kemId = ((config[1] << 8) | config[2]) as KemId;
     const suite = new CipherSuite({
       kem: kemId,
-      kdf: Kdf.HkdfSha256, // Garbage (to create the suite)
-      aead: Aead.Aes128Gcm, // Garbage (to create the suite)
+      kdf: KdfId.HkdfSha256, // Garbage (to create the suite)
+      aead: AeadId.Aes128Gcm, // Garbage (to create the suite)
     });
-    const kemContext = await suite.kemContext();
-    const publicKey = await kemContext.deserializePublicKey(
-      config.slice(3, 3 + suite.kemPublicKeySize),
+    const publicKey = await suite.kem.deserializePublicKey(
+      toBuffer(config.slice(3, 3 + suite.kem.publicKeySize)),
     );
-    const offset = 3 + suite.kemPublicKeySize + 2; // skip over the length, since we pick the first one pair of symmetric algorithms
-    const kdfId = (config[offset] << 8) | config[offset + 1];
-    const aeadId = (config[offset + 2] << 8) | config[offset + 3];
+    const offset = 3 + suite.kem.publicKeySize + 2; // skip over the length, since we pick the first one pair of symmetric algorithms
+    const kdfId = ((config[offset] << 8) | config[offset + 1]) as KdfId;
+    const aeadId = ((config[offset + 2] << 8) | config[offset + 3]) as AeadId;
 
     const publicKeyConfig = new PublicKeyConfig(
       keyId,
@@ -377,26 +389,30 @@ export class Client {
   }
 
   async encapsulate(encodedRequest: Uint8Array): Promise<ClientRequestContext> {
-    let hdr = new Uint8Array([this.config.keyId]);
-    hdr = concatArrays(hdr, i2Osp(this.suite.kem, 2));
-    hdr = concatArrays(hdr, i2Osp(this.suite.kdf, 2));
-    hdr = concatArrays(hdr, i2Osp(this.suite.aead, 2));
+    let hdr: Uint8Array = new Uint8Array([this.config.keyId]);
+    hdr = concatArrays(hdr, i2Osp(this.suite.kem.id, 2));
+    hdr = concatArrays(hdr, i2Osp(this.suite.kdf.id, 2));
+    hdr = concatArrays(hdr, i2Osp(this.suite.aead.id, 2));
 
-    let info = new Uint8Array(new TextEncoder().encode(requestInfoLabel));
+    let info: Uint8Array = new Uint8Array(
+      new TextEncoder().encode(requestInfoLabel),
+    );
     info = concatArrays(info, new Uint8Array([0x00]));
     info = concatArrays(info, hdr);
 
     const publicKey = this.config.publicKey;
     const sender = await this.suite.createSenderContext({
       recipientPublicKey: publicKey,
-      info: info,
+      info: toBuffer(info),
     });
 
-    const encRequest = new Uint8Array(await sender.seal(encodedRequest));
+    const encRequest = new Uint8Array(
+      await sender.seal(toBuffer(encodedRequest)),
+    );
     const enc = new Uint8Array(sender.enc);
     const exportContext = new TextEncoder().encode(responseInfoLabel);
     const secret = new Uint8Array(
-      await sender.export(exportContext, this.suite.aeadKeySize),
+      await sender.export(toBuffer(exportContext), this.suite.aead.keySize),
     );
     const clientRequest = new ClientRequestContext(
       this.suite,
@@ -425,7 +441,12 @@ class ClientRequest {
   public readonly enc: Uint8Array;
   public readonly encapsulatedReq: Uint8Array;
 
-  constructor(suite: CipherSuite, hdr: Uint8Array, enc: Uint8Array, encapsulatedReq: Uint8Array) {
+  constructor(
+    suite: CipherSuite,
+    hdr: Uint8Array,
+    enc: Uint8Array,
+    encapsulatedReq: Uint8Array,
+  ) {
     this.suite = suite;
     this.hdr = hdr;
     this.enc = enc;
@@ -433,7 +454,7 @@ class ClientRequest {
   }
 
   encode(): Uint8Array {
-    var prefix = concatArrays(this.hdr, this.enc);
+    const prefix = concatArrays(this.hdr, this.enc);
     return concatArrays(prefix, this.encapsulatedReq);
   }
 
@@ -441,7 +462,7 @@ class ClientRequest {
     const encapsulatedRequest = this.encode();
     return new Request(relayUrl, {
       method: "POST",
-      body: encapsulatedRequest,
+      body: encapsulatedRequest as unknown as BodyInit,
       headers: {
         "Content-Type": "message/ohttp-req",
       },
@@ -467,32 +488,27 @@ class ClientRequestContext {
   }
 
   async decapsulate(serverResponse: ServerResponse): Promise<Uint8Array> {
-    const senderEnc = new Uint8Array(
-      this.request.enc,
-      0,
-      this.request.enc.length,
-    );
-    const salt = concatArrays(senderEnc, serverResponse.responseNonce);
+    const salt = concatArrays(this.request.enc, serverResponse.responseNonce);
 
-    const kdf = await this.suite.kdfContext();
-    const prk = await kdf.extract(salt, this.secret);
+    const kdf = this.suite.kdf;
+    const prk = await kdf.extract(toBuffer(salt), toBuffer(this.secret));
     const aeadKey = await kdf.expand(
       prk,
-      new TextEncoder().encode(aeadKeyLabel),
-      this.suite.aeadKeySize,
+      toBuffer(new TextEncoder().encode(aeadKeyLabel)),
+      this.suite.aead.keySize,
     );
     const aeadNonce = await kdf.expand(
       prk,
-      new TextEncoder().encode(aeadNonceLabel),
-      this.suite.aeadNonceSize,
+      toBuffer(new TextEncoder().encode(aeadNonceLabel)),
+      this.suite.aead.nonceSize,
     );
 
-    const aeadKeyS = await this.suite.createAeadKey(aeadKey);
+    const aeadKeyS = this.suite.aead.createEncryptionContext(aeadKey);
     const request = new Uint8Array(
       await aeadKeyS.open(
         aeadNonce,
-        serverResponse.encResponse,
-        new TextEncoder().encode(""),
+        toBuffer(serverResponse.encResponse),
+        toBuffer(new TextEncoder().encode("")),
       ),
     );
 
@@ -501,8 +517,8 @@ class ClientRequestContext {
 
   async decodeAndDecapsulate(msg: Uint8Array): Promise<Uint8Array> {
     const responseNonceLen = max(
-      this.suite.aeadKeySize,
-      this.suite.aeadNonceSize,
+      this.suite.aead.keySize,
+      this.suite.aead.nonceSize,
     );
     const responseNonce = msg.slice(0, responseNonceLen);
     const encResponse = msg.slice(responseNonceLen, msg.length);

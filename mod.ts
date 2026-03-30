@@ -3,8 +3,8 @@ export {
   DeterministicKeyConfig,
   KeyConfig,
   PublicKeyConfig,
+  Server,
   ServerResponse,
   ServerResponseContext,
-  Server,
 } from "./src/ohttp.ts";
 export * from "./src/errors.ts";
