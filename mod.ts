@@ -1,5 +1,6 @@
 export {
   Client,
+  ClientConstructor,
   DeterministicKeyConfig,
   KeyConfig,
   PublicKeyConfig,
